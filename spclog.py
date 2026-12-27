@@ -50,13 +50,14 @@ def tags(b):
 class Note:
     """at, end, over: samples. tick, end_tick: the driver's. pitch [(sample, register)], level
     [(sample, left, right)], env [(sample, 0-$7FF)] (GAIN voices only) as they move while it is held.
-    sample: the addresses its BRR starts at and loops to."""
+    sample: the addresses its BRR starts at and loops to. gone: its KOFF, where a driver faded it out before
+    that and `end` is where the fade begins (spc2taud.shapes)."""
     __slots__ = ('voice', 'at', 'tick', 'end', 'end_tick', 'srcn', 'sample', 'adsr', 'gain', 'noise', 'echo', 'pmon',
-                 'pitch', 'level', 'env', 'let_go', 'over', 'key', 'bends', 'levels', 'variant', 'vel')
+                 'pitch', 'level', 'env', 'let_go', 'over', 'gone', 'key', 'bends', 'curve', 'variant', 'vel')
 
     def __init__(self):
         self.pitch, self.level, self.env = [], [], []
-        self.end = self.end_tick = self.over = self.let_go = None
+        self.end = self.end_tick = self.over = self.let_go = self.gone = None
 
 
 class Song:
@@ -400,7 +401,7 @@ def nearly(s, order, votes, twin, last):
         if len(back) >= 40:
             tried.append((sum(twin(n, -p) is not None for n in back) / len(back), p))
     most = max(tried, default=(0, 0))[0]
-    if most < 0.78:                                          # (the right one: 0.84 to 0.96 in Doom; others to 0.73)
+    if most < 0.78:                                          # (the right one: 0.84 to 0.96 in Doom; shorter ones to 0.73)
         return None
     p = min(p for part, p in tried if part >= max(0.78, most - 0.12))
     p = max((x for x in tried if abs(x[1] - p) <= 3))[1]     # (a tick beside it does nearly as well)

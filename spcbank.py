@@ -266,7 +266,8 @@ def sf2_env(held, sustain, release=None):
 
 
 class Preset:
-    """name, bank, prog, sample (its index), root + cents (what the register $1000 sounds as),
+    """name, bank, prog, sample (its index), root + semis + cents (what the register $1000 sounds as; the semis
+    where a root is past the keyboard's end: some games tune a sample there),
     env (held, sustain, release or None for the chip's own)"""
 
     def __init__(self, **k):
@@ -294,7 +295,7 @@ def build_sf2(path, presets, samples, title, comment, envs=None):
         gens = [(43, 127 << 8)]
         if envs is None:
             gens += sf2_env(*p.env)
-        gens += [(54, 1 if samples[p.sample].loop else 0), (52, p.cents)]
+        gens += [(54, 1 if samples[p.sample].loop else 0), (51, p.semis), (52, p.cents)]
         if envs is not None:
             envs[len(envs) + 1] = make_env(*p.env)
             gens.append((MARK, len(envs)))

@@ -41,6 +41,7 @@ sys.path.insert(0, HERE)
 
 import drvenv                                                       # noqa: E402
 import spcbank                                                      # noqa: E402
+import spcbend                                                      # noqa: E402
 import spclog                                                       # noqa: E402
 from spclog import Unsupported, RATE, at_time                       # noqa: E402
 
@@ -48,18 +49,16 @@ CONVERTERS = os.path.normpath(os.path.join(HERE, '..', '..', 'microtone-worker',
 BEAT = 24                    # sequence ticks a beat: N-SPC's quarter note
 SUB = 8                      # MIDI ticks a sequence tick
 CHANNEL = [0, 1, 2, 3, 4, 5, 6, 7]
-JUMP = 0.5                   # semitones a held note moves at once, not sliding: legato
 
 
 def load_midi2taud():
     """midi2taud.py as a module, with two lines changed: the song's flags say the SNES's Gaussian
-    interpolation, and a held note that jumps to another pitch is there at once."""
+    interpolation, and the pitch of a held note is spcbend.py's work."""
     path = os.path.join(CONVERTERS, 'midi2taud.py')
     with open(path, encoding='utf-8') as f:
         src = f.read()
     for old, new in (('flags_byte=0x00,', 'flags_byte=0x10,'),   # rrr = 4 (Taud File Format §4.1)
-                     ('step = math.ceil(abs(target - cur) / (speed - 1))',
-                      'step = porta_step(st, ftr, abs(target - cur), speed)')):
+                     ('    seg_count = 0\n', '    seg_count = bends(cells, notes, song, speed, shift_ft)\n')):
         if src.count(old) != 1:
             sys.exit(f'error: midi2taud.py changed: it has no {old!r}')
         src = src.replace(old, new)
@@ -68,21 +67,9 @@ def load_midi2taud():
     mod = types.ModuleType('midi2taud')
     mod.__file__ = path
     sys.modules['midi2taud'] = mod
-    mod.porta_step = porta_step
     exec(compile(src, path, 'exec'), mod.__dict__)
     mod.envs = drvenv.install(mod)
     return mod
-
-
-def porta_step(st, to, way, speed):
-    """How far a slide goes each tick of its row, which ends at fine tick `to`: as far as gets it
-    there by then, or, where the pitch jumped (JUMP), the whole way on the first."""
-    i, j = bisect.bisect_right(st.bend_ft, to - speed), bisect.bisect_right(st.bend_ft, to)
-    vals = st.bend_val[max(0, i - 1):j]
-    most = max((abs(b - a) for a, b in zip(vals, vals[1:])), default=0.0)
-    if most >= JUMP and most >= 0.6 * abs(vals[-1] - vals[0]):
-        return 0xFFFF
-    return math.ceil(way / (speed - 1))
 
 
 # ── levels ───────────────────────────────────────────────────────────────────
@@ -159,7 +146,7 @@ def shapes(notes, s):
         c = gain_curve(n, s)
         r = split(c) if n.end is not None else None
         if r is not None:
-            n.end = n.at + r * spcbank.FRAME
+            n.gone, n.end = n.end, n.at + r * spcbank.FRAME
             n.end_tick = max(n.tick, spclog.tick_of(s, n.end))
             falls[id(n)] = [v / (c[r - 1] or 1.0) for v in c[r:]]
             c = c[:r]
@@ -297,7 +284,8 @@ def instruments(s, notes):
         if echo:
             name += ' echo'
         presets.append(spcbank.Preset(name=name, bank=i // 128, prog=i % 128, sample=sample_at[src],
-                                      root=max(0, min(127, root)), cents=round(-100 * frac), env=env))
+                                      root=max(0, min(127, root)), semis=max(0, min(127, root)) - root,
+                                      cents=round(-100 * frac), env=env))
         for n, gain, _w in by[k]:
             n.variant, n.vel = i, gain * quiet[id(n)]
             if n.noise:
@@ -330,15 +318,35 @@ def pick_loop(s, loop, notes):
     return best[1], best[1] + p
 
 
-def jumps(n):
-    """Where a held note moves to another pitch at once: [sample]."""
-    return [b[0] for a, b in zip(n.bends, n.bends[1:]) if abs(b[1] - a[1]) >= JUMP and (n.end is None or b[0] < n.end)]
+def bend_curves(s, notes, zero):
+    """Each note's pitch as it moves, from its strike to its KOFF: n.curve, [(sequence ticks from `zero`, note
+    word)]. Many drivers write the next note's pitch a moment before that: it is not its own."""
+    for n in notes:
+        stop = math.inf if n.end is None else spclog.place(s, n.gone or n.end) - 0.25
+        held = [x for x in n.bends if x[0] == n.bends[0][0] or spclog.place(s, x[0]) < stop]
+        n.curve = []
+        for t, b in held:
+            at, p = max(n.tick - zero, spclog.place(s, t) - zero), spcbend.word(n.key + b)
+            if n.curve and n.curve[-1][0] == at:
+                n.curve.pop()
+            if not n.curve or n.curve[-1][1] != p:
+                n.curve.append((at, p))
 
 
-def grid(s, notes, loop, zero):
-    """→ (rows a beat, ticks a row, Taud ticks a sequence tick). A sequence tick is one Taud
-    tick, or two or three where that brings a whole BPM nearer; a row is 6 sequence ticks (a 16th),
-    or 3 where more than one note in twenty falls between."""
+def moves_until(s, n, end):
+    """The sequence tick, with its fraction, that a note's pitch matters until."""
+    return max(n.tick + 1 / 3, min(end, end if n.end is None else spclog.place(s, n.gone or n.end)))
+
+
+def grid(s, notes, loop, zero, end):
+    """→ (rows a beat, ticks a row, Taud ticks a sequence tick, sequence ticks a beat).
+
+    A row is 6 sequence ticks (a 16th), or 3 where more than one note in twenty falls between; a sequence tick
+    is one Taud tick, or two or three where that brings a whole BPM nearer. The bends may want it finer, never
+    coarser: 3 for 6, and 2 or 1 in a jingle or a sound effect, where a few hundred rows are no matter; or more
+    ticks, where the tempo is as good. Then the cheapest is taken: a cent that the pitch is out on the mean of all
+    the notes' time (spcbend.error), 800 rows more to scroll through, two more ticks a sequence tick, or a
+    thousandth of the tempo, are 1 each."""
     span = {}
     for t in s.took[zero:loop[1] if loop else None]:
         span[t] = span.get(t, 0) + 1
@@ -350,16 +358,34 @@ def grid(s, notes, loop, zero):
             bpm = 2.5 * k / t
             e += c / total * (abs(round(bpm) / bpm - 1) if 25 <= bpm <= 1048 else 1.0)
         return e
-    k = min((1, 2, 3), key=lambda k: off(k) + 0.0005 * (k - 1))
-    on = [n.tick - zero for n in notes] + [spclog.tick_of(s, t) - zero for n in notes for t in jumps(n)]
-    between = sum(1 for x in on if x % 6) / len(on)
-    odd = loop is not None and ((loop[1] - loop[0]) % 6 or (loop[0] - zero) % 6)
-    return (4, 6 * k, k) if between <= 0.05 and not odd and 6 * k <= 15 else (8, 3 * k, k)
+    lasts = lambda n: moves_until(s, n, end) - n.tick
+    moving = {}                                              # equal notes are looked at once
+    for n in notes:
+        if len(n.curve) > 1:
+            at = n.tick - zero
+            key = (at % 6, round(lasts(n), 1), tuple((round(x - at, 1), round(p / 4)) for x, p in n.curve))
+            moving.setdefault(key, [n, 0])[1] += 1
+    played = sum(lasts(n) for n in notes)
+
+    def out(r, k):
+        return sum(many * spcbend.error([(x * k, p) for x, p in n.curve], (n.tick - zero) * k, (n.tick - zero) * k + max(1, round(lasts(n) * k)), r * k, k) / k
+                   for n, many in moving.values()) / played
+    between = sum(1 for n in notes if (n.tick - zero) % 6) / len(notes)
+    fits = lambda r: loop is None or not ((loop[1] - loop[0]) % r or (loop[0] - zero) % r)
+    k0 = min((1, 2, 3), key=lambda k: off(k) + 0.0005 * (k - 1))
+    r0 = 6 if between <= 0.05 and fits(6) and 6 * k0 <= 15 else 3
+    rows = [r0] + ([3] if r0 == 6 else []) + [r for r in (2, 1) if (end - zero) / r <= 512 and fits(r)]
+    ticks = [k for k in range(k0, 7) if off(k) <= off(k0) + 0.0005]
+    choice = [(1000 * off(k) + (k - 1) / 2 + (end - zero) / r / 800 + out(r, k), r, k)
+              for r in rows for k in ticks if 2 <= r * k <= 15]
+    _cost, r, k = min(choice)
+    beat = BEAT if r > 2 else 8 * r                          # (midi2taud wants a power of two of rows to a beat)
+    return beat // r, r * k, k, beat
 
 
-def build_events(s, notes, loop, end, title, row, k, zero):
-    """→ midi2taud's events. Voice v is channel v; time counts from tick `zero`, the song's first note. row:
-    sequence ticks a row; k: Taud ticks a sequence tick."""
+def build_events(s, notes, loop, end, title, beat, zero):
+    """→ midi2taud's events. Voice v is channel v; time counts from tick `zero`, the song's first note. The
+    bends are not in them (spcbend.py)."""
     ev = []
 
     def pos(t):
@@ -372,7 +398,7 @@ def build_events(s, notes, loop, end, title, row, k, zero):
     for i in range(zero, min(len(s.took), end + 1)):
         if last is None or abs(s.took[i] / last - 1) > 0.002:
             last = s.took[i]
-            put((i - zero) * SUB, 0, ('tempo', 60.0 / (BEAT * last)))
+            put((i - zero) * SUB, 0, ('tempo', 60.0 / (beat * last)))
     if loop:
         put((loop[0] - zero) * SUB, 0, ('loopstart',))
         put((loop[1] - zero) * SUB, 0, ('loopend',))
@@ -384,18 +410,13 @@ def build_events(s, notes, loop, end, title, row, k, zero):
         if not mine:
             continue
         ch = CHANNEL[v]
-        for n in mine:                                       # (a voice's pitch goes on moving after it is let go)
-            n.bends = [x for x in n.bends if n.end is None or x[0] < n.end] or n.bends[:1]
-        reach = max([abs(b) for n in mine for _t, b in n.bends] + [0.0])
-        rng = max(2, min(127, int(reach) + 1))
-        for num, val in ((101, 0), (100, 0), (6, rng), (38, 0), (7, 127)):
-            put(0, 1, ('cc', ch, num, val))
+        put(0, 1, ('cc', ch, 7, 127))
         now = {}
 
         def say(at, what, val):
             if now.get(what) != val:
                 now[what] = val
-                put(at, 1, ('bend', ch, val) if what == 'bend' else ('cc', ch, what, val))
+                put(at, 1, ('cc', ch, what, val))
         for i, n in enumerate(mine):
             start = (n.tick - zero) * SUB
             stop = max(start + 1, min((end - zero) * SUB, pos(n.end) if n.end is not None else math.inf))
@@ -410,17 +431,6 @@ def build_events(s, notes, loop, end, title, row, k, zero):
                     break
                 say(at, 11, max(1, round(127 * math.sqrt(x / peak))) if x > 0 else 0)
                 say(at, 10, round(127 * w))
-            jumping, before = set(jumps(n)), start
-            for t, b in n.bends:
-                at = start if t <= n.at else max(start, pos(t))
-                if t in jumping:
-                    # a slide begins on the second tick of a row: the row nearest, and a tick into it
-                    q = spclog.tick_of(s, t) - zero
-                    at = max(start, ((q + row // 2) // row * row if q % row > row / 2 else q // row * row) * SUB) + SUB // k
-                at = before = max(at, before)
-                if at >= stop and t > n.at:
-                    break
-                say(at, 'bend', max(0, min(16383, 8192 + round(b / rng * 8192))))
             bank, prog = n.variant // 128, n.variant % 128
             if now.get('prog') != n.variant:
                 now['prog'] = n.variant
@@ -518,13 +528,17 @@ def convert(path, out, args, m2t=None):
 
     presets, samples = instruments(s, notes)
     zero = min(n.tick for n in zero_notes)
-    rpb, speed, k = grid(s, notes, loop, zero)
-    merged, top = build_events(s, notes, loop, end, title, speed // k, k, zero)
+    bend_curves(s, notes, zero)
+    rpb, speed, k, beat = grid(s, notes, loop, zero, end)
+    merged, top = build_events(s, notes, loop, end, title, beat, zero)
     stem = os.path.splitext(out)[0]
     spcbank.build_sf2(stem + '.sf2', presets, samples, title, f"spc2taud: {t['game']}")
     if m2t is None:
         m2t = load_midi2taud()
-    m2t.parse_midi = lambda _p: (('ppq', BEAT * SUB), merged, {CHANNEL[v]: f'Voice {v}' for v in range(8)})
+    m2t.parse_midi = lambda _p: (('ppq', beat * SUB), merged, {CHANNEL[v]: f'Voice {v}' for v in range(8)})
+    curves = {(CHANNEL[n.voice], (n.tick - zero) * k): ([(x * k, p) for x, p in n.curve], round((moves_until(s, n, end) - zero) * k))
+              for n in notes}
+    m2t.bends = lambda *a: spcbend.place(m2t, *a, curves, k)
     m2t.envs.clear()
     argv = sys.argv
     opts = [] if '--rpb' in args.rest or '--speed' in args.rest else ['--rpb', str(rpb), '--speed', str(speed)]
