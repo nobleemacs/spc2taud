@@ -88,9 +88,13 @@ def decode(ram, start, again):
 
 def full(pcm):
     """→ (the sample as loud as it goes, what that turned it up by): Taud's have eight bits, and
-    many a BRR sample uses a tenth of its sixteen."""
+    many a BRR sample uses a tenth of its sixteen.
+
+    As loud as it goes is bytes 1…254, never 0 or 255: three frames in a row at either are full scale to
+    the Gaussian, whose sum then runs over and comes out upside down (at phases 0, 1 and 9 of 256). The
+    chip does that too, but only with a sample that is that loud by itself, and this gain is ours."""
     top = max(max(pcm), -min(pcm), 1)
-    up = min(32.0, 32700.0 / top)
+    up = min(32.0, 32511.0 / top)
     return [round(v * up) for v in pcm], up
 
 
