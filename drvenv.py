@@ -28,18 +28,25 @@ heard()    The drivers have few channels: a new note takes a releasing one over,
 
 fit_sample() resamples a recording too long for a Taud record.
 
-install() puts both into a loaded midi2taud, by wrapping its functions; the file on
+is_kit()   What is called `drums` is a drum kit: marked as percussion, its notes shown by
+           General MIDI's drum names (the `INtn` section). Neither changes a sound.
+
+install() puts all this into a loaded midi2taud, by wrapping its functions; the file on
 disk is untouched. A zone names its envelope by generator 59 (unused5 in SF2.04
 §8.1.2: read by nobody) in the SoundFont handed to midi2taud.
 """
 
+import binascii
 import math
+import re
+import struct
 
 MARK = 59                     # the SF2 generator that names a zone's Env
 NODES = 25
 FULL = 255
 NNA_RELEASE = 0x20            # byte 186: Nnn = 4 (bit 5 is its high bit, 0–1 its low ones)
 NNA_BITS = 0x23
+GM_DRUMS = 10128              # the notation that names a key by its General MIDI drum (TAUD_FILE_FORMAT.md §9.20)
 
 
 def db(x):
@@ -58,12 +65,13 @@ class Env:
     """One zone's curves, amplitudes 0…1 a driver frame: `held` from the note's first
     frame until it reaches `sustain` (where it stays), `release` from the frame of
     the key-off on, down to 0 (or its last level, if the driver stops there)."""
-    __slots__ = ('held', 'sustain', 'release', 'frame', 'drawn', 'pitch')
+    __slots__ = ('held', 'sustain', 'release', 'frame', 'drawn', 'pitch', 'part')
 
     def __init__(self, held, sustain, release, frame):
         self.held, self.sustain, self.release, self.frame = held, sustain, release, frame
         self.drawn = {}
         self.pitch = None             # (semitones off the zone's own pitch, seconds a step), where it moves by itself
+        self.part = None              # a word: the zones of another word are another layer of the instrument
 
     def nodes(self, tick):
         k = round(tick * 1e6)
@@ -352,11 +360,27 @@ def let_go_early(notes):
             n.end_ft -= 1
 
 
+# ── drum kits ────────────────────────────────────────────────────────────────
+def is_kit(name):
+    """Whether an instrument's name says it is a drum kit: `P127 drums`, `drums DC45D4 PSG`."""
+    return re.search(r'\bdrums\b', name, re.I) is not None
+
+
+def drum_names(names):
+    """The `INtn` section (TAUD_FILE_FORMAT.md §9.20) that has the kits among an instrument
+    table's names shown as General MIDI's drums; b'' where there is none. (A layer, from $100 on, is
+    shown nowhere.)"""
+    out = b''.join(struct.pack('<4H', slot, 0, GM_DRUMS, binascii.crc_hqx(name.encode('utf-8', 'replace'), 0xFFFF))
+                   for slot, name in enumerate(names[:0x100]) if name and is_kit(name))
+    return b'INtn' + struct.pack('<I', len(out)) + out if out else b''
+
+
 # ── midi2taud ────────────────────────────────────────────────────────────────
 def install(m2t):
     """→ the {mark: Env} the wrapped midi2taud reads: fill it before main()."""
     for name in ('_zone_fadeout', '_effective_vol_env', '_instrument_records',
-                 'ENV_PRESENT_BIT', 'ENV_SUS_ENABLE', 'INST_VOLENV8', 'allocate_voices', '_pitch_env_block'):
+                 'ENV_PRESENT_BIT', 'ENV_SUS_ENABLE', 'INST_VOLENV8', 'allocate_voices', '_pitch_env_block',
+                 '_partition_layers', 'allocate_slots', 'build_project_data', 'PERCUSSION_FLAG', 'META_PERCUSSION_FLAG'):
         if not hasattr(m2t, name):
             raise SystemExit(f'error: midi2taud.py changed: it has no {name}')
     envs = {}
@@ -396,12 +420,45 @@ def install(m2t):
 
     records = m2t._instrument_records
 
-    def instrument_records(sf, layer_insts, *rest):
-        out = records(sf, layer_insts, *rest)
+    def instrument_records(sf, layer_insts, meta_records, *rest):
+        out = records(sf, layer_insts, meta_records, *rest)
         for ti in layer_insts:
             if ti.usable and env_of(ti.canonical.zone) is not None:
                 o = ti.slot * 256 + 186
                 out[o] = (out[o] & ~NNA_BITS) | NNA_RELEASE
+            if ti.usable and is_kit(ti.name):
+                out[ti.slot * 256 + 14] |= m2t.PERCUSSION_FLAG
+        for slot, name, _layers in meta_records:
+            if is_kit(name):
+                out[slot * 256] |= m2t.META_PERCUSSION_FLAG
         return out
     m2t._instrument_records = instrument_records
+
+    partition = m2t._partition_layers
+    part_of = lambda z: env_of(z).part if env_of(z) is not None else None
+
+    def partition_layers(zones, *rest):
+        parts = list(dict.fromkeys(part_of(z) for z in zones))
+        if len(parts) < 2:
+            return partition(zones, *rest)
+        done = [partition([z for z in zones if part_of(z) == x], *rest) for x in parts]
+        return sum((d[0] for d in done), []), sum(d[1] for d in done), sum(d[2] for d in done)
+    m2t._partition_layers = partition_layers
+
+    slots = m2t.allocate_slots
+
+    def allocate_slots(*args):
+        layer_insts, meta_records, slot_name, note_slot = slots(*args)
+        for ti in layer_insts:
+            if ti.is_meta_layer and part_of(ti.canonical.zone):
+                slot_name[ti.slot] = f'{ti.name} {part_of(ti.canonical.zone)}'
+        return layer_insts, meta_records, slot_name, note_slot
+    m2t.allocate_slots = allocate_slots
+
+    project = m2t.build_project_data
+
+    def build_project_data(**what):
+        out = project(**what)
+        return out + drum_names(what.get('instrument_names') or []) if out else out
+    m2t.build_project_data = build_project_data
     return envs
